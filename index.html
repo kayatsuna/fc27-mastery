@@ -22,6 +22,21 @@ const raw=[
 const archetypes=raw.map(([id,position,name,special,p20,p55,a,b])=>({id,position,name,special:special.split('|'),playstyles:{20:p20,55:p55},mastery:{[a]:{10:1,55:1},[b]:{10:1,30:2,55:1}}}));
 const $=id=>document.getElementById(id),table=$('table'),scroll=$('scroll');
 const state={levels:Object.fromEntries(archetypes.map(a=>[a.id,0])),excludeGK:true,incompleteOnly:false,showPlaystyles:true,position:'all'};
+// Read-only bridge for the Apps Script build simulator. Keep the existing storage key.
+const BRIDGE_VERSION=1;
+function normalizeLevels(levels){return Object.fromEntries(archetypes.map(a=>{const n=Number(levels?.[a.id]);return [a.id,Math.max(0,...MILESTONES.filter(m=>Number.isFinite(n)&&n>=m))]}))}
+function readProgress(){
+ try{const saved=localStorage.getItem(STORAGE_KEY);if(!saved)return {status:'missing',levels:null};const data=JSON.parse(saved);if(!data.levels||typeof data.levels!=='object')return {status:'invalid',levels:null};return {status:'ok',levels:normalizeLevels(data.levels)}}catch(_){return {status:'unavailable',levels:null}}
+}
+function trustedSimulator(origin){try{const u=new URL(origin);return u.protocol==='https:'&&(u.hostname==='script.google.com'||u.hostname==='script.googleusercontent.com'||u.hostname.endsWith('-script.googleusercontent.com'))}catch(_){return false}}
+window.addEventListener('message',event=>{
+ if(event.source!==window.parent||event.source===window||!trustedSimulator(event.origin))return;
+ const message=event.data;if(!message||message.type!=='fc27.mastery.request'||message.version!==BRIDGE_VERSION||typeof message.requestId!=='string'||message.requestId.length>100)return;
+ const progress=readProgress();event.source.postMessage({type:'fc27.mastery.response',version:BRIDGE_VERSION,requestId:message.requestId,...progress},event.origin)
+});
+// Hidden bridge reads only: never initializes or overwrites progress in an isolated storage partition.
+if(new URLSearchParams(location.search).get('bridge')==='1')return;
+
 function status(message,error=false){$('save').textContent=message;$('save').classList.toggle('save-error',error)}
 function save(){try{const data=JSON.stringify(state);localStorage.setItem(STORAGE_KEY,data);if(localStorage.getItem(STORAGE_KEY)!==data)throw Error('readback');status('✓ 自動保存済み　'+new Date().toLocaleTimeString('ja-JP',{hour:'2-digit',minute:'2-digit'}))}catch(e){status('ブラウザへの保存ができません。ページを閉じると進捗が失われる可能性があります。',true)}}
 function load(){try{const data=localStorage.getItem(STORAGE_KEY);if(!data){save();return}const s=JSON.parse(data);if(!s.levels||typeof s.levels!=='object')throw Error('invalid');for(const a of archetypes){const n=Number(s.levels[a.id]);state.levels[a.id]=Number.isFinite(n)?Math.max(0,Math.min(100,Math.floor(n))):0}for(const key of ['excludeGK','incompleteOnly','showPlaystyles'])if(typeof s[key]==='boolean')state[key]=s[key];if(['all','GK','DF','MF','FW'].includes(s.position))state.position=s.position;if(state.excludeGK&&state.position==='GK')state.position='all';status('✓ 前回の進捗を復元しました。')}catch(e){status('保存データを読み込めませんでした。',true)}}
@@ -36,5 +51,9 @@ function body(keep=false){const top=scroll.scrollTop,left=scroll.scrollLeft,focu
 function render(keep=false){controls();summary();header();body(keep)}
 for(const p of ['all','GK','DF','MF','FW']){const b=document.createElement('button');b.type='button';b.dataset.position=p;b.textContent=p==='all'?'すべて':p;b.onclick=()=>{state.position=p;save();controls();body()};$('positions').append(b)}
 $('exclude').onchange=e=>{state.excludeGK=e.target.checked;if(state.excludeGK&&state.position==='GK')state.position='all';save();controls();summary();body()};$('incomplete').onchange=e=>{state.incompleteOnly=e.target.checked;save();body()};$('toggle').onclick=()=>{state.showPlaystyles=!state.showPlaystyles;save();render(true)};window.addEventListener('resize',width);load();render();
+const copy=document.createElement('button');copy.type='button';copy.textContent='シミュレーター連携用データをコピー';copy.style.cssText='margin:8px 0;padding:7px 10px;border-radius:5px;cursor:pointer';
+const copyStatus=document.createElement('span');copyStatus.setAttribute('role','status');copyStatus.style.cssText='margin-left:8px;color:#526579;font-size:12px';
+$('save').after(copy,copyStatus);
+copy.onclick=async()=>{const code=JSON.stringify({type:'fc27.mastery.progress',version:BRIDGE_VERSION,levels:normalizeLevels(state.levels)});try{await navigator.clipboard.writeText(code);copyStatus.textContent='コピーしました'}catch(_){const field=document.createElement('textarea');field.value=code;field.readOnly=true;field.setAttribute('aria-label','連携用データ');field.style.cssText='display:block;width:100%;min-height:65px;margin:8px 0';copyStatus.after(field);field.select();copyStatus.textContent='表示されたデータをコピーしてください'}};
 })();
 </script></body></html>
