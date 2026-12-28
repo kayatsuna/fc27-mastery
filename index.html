@@ -10,8 +10,10 @@
 .mastery-controls button{min-height:31px;padding:4px 8px}
 .bulk-control label{display:inline-flex;align-items:center;gap:4px}
 .mastery-controls #toggle{margin-left:auto;white-space:nowrap}
-#bulk-result{margin:0 0 8px;padding:0}
-#bulk-result:empty{display:none}
+.mastery-feedback{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;font-size:11px;color:#666;margin-bottom:6px}
+.mastery-feedback a{color:#244c88}
+#bulk-result,#save{margin:0;padding:0}
+#bulk-result:empty,#save:empty{display:none}
 .backup-control{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin:8px 0 12px}
 @media(max-width:600px){.mastery-controls{gap:6px 8px}.mastery-controls #toggle{margin-left:0}}
 .backup-control [role=status]{color:#526579;font-size:12px}
@@ -25,14 +27,18 @@ button:disabled{opacity:.5;cursor:default}
 </div>
 <button id="toggle" type="button"></button>
 </div>
-<div class="note" id="bulk-result" role="status"></div>
-<div class="table-scroll" id="scroll"><table id="table"><colgroup id="columns"></colgroup><thead id="head"></thead></table></div><div class="legend"><span><strong class="boost-acquired">+1</strong> 取得済み</span><span><strong class="boost-pending">+1</strong> 未取得</span><span><strong class="legend-total">+4</strong> 取得済み合計</span></div><div class="save-status" id="save" role="status"></div>
+<div class="mastery-feedback">
+<span id="bulk-result" role="status"></span>
+<span id="save" role="status"></span>
+<a id="mastery-hosted" target="_blank" rel="noopener noreferrer" hidden>保存用ページで開く</a>
+</div>
+<div class="table-scroll" id="scroll"><table id="table"><colgroup id="columns"></colgroup><thead id="head"></thead></table></div><div class="legend"><span><strong class="boost-acquired">+1</strong> 取得済み</span><span><strong class="boost-pending">+1</strong> 未取得</span><span><strong class="legend-total">+4</strong> 取得済み合計</span></div><div id="simulator-export"></div>
 <div class="backup-control">
 <button id="backup-download" type="button">バックアップを保存</button>
 <button id="backup-restore" type="button">バックアップから復元</button>
 <input id="backup-file" type="file" accept=".json,application/json" hidden>
 <span id="backup-status" role="status"></span>
-</div><div class="note">※マスタリーの能力ブーストは、全アーキタイプに適用される永続的なブーストです。<br>※到達Lvのプルダウンから、達成済みのマイルストーンを選択してください。<br>※進捗はこのブラウザに保存されます。別の端末や閲覧環境に移すときは、バックアップを保存して復元してください。</div></main>
+</div><div class="note">※マスタリーの能力ブーストは、全アーキタイプに適用される永続的なブーストです。<br>※到達Lvのプルダウンから、達成済みのマイルストーンを選択してください。<br>※進捗の保存先はブラウザや開き方によって異なります。別の端末に移すときは、バックアップから復元できます。</div></main>
 <script>
 (()=>{'use strict';
 const MILESTONES=[10,30,55],PLAYSTYLE_LEVELS=[20,55],MAX_LEVEL=Math.max(...MILESTONES),STORAGE_KEY='fc27_mastery_progress';
@@ -55,8 +61,13 @@ const $=id=>document.getElementById(id),table=$('table'),scroll=$('scroll');
 const state={levels:Object.fromEntries(archetypes.map(a=>[a.id,0])),excludeGK:true,incompleteOnly:false,showPlaystyles:true,position:'all'};
 // Read-only bridge for the Apps Script build simulator. Keep the existing storage key.
 const BRIDGE_VERSION=1;
+const HOSTED_URL = 'https://kayatsuna.github.io/fc27-mastery/';
+const hosted = new URL(HOSTED_URL);
+const directlyHosted = window.top === window && location.origin === hosted.origin &&
+  [hosted.pathname, hosted.pathname + 'index.html'].includes(location.pathname);
+const transferPrefix = '#progress=';
 function normalizeLevels(levels){return Object.fromEntries(archetypes.map(a=>{const n=Number(levels?.[a.id]);return [a.id,Math.max(0,...MILESTONES.filter(m=>Number.isFinite(n)&&n>=m))]}))}
-function browserDatabase(action, snapshot) {
+function browserDatabase(snapshot) {
   return new Promise(resolve => {
     const timer = setTimeout(() => resolve({ok:false}), 1200);
     function finish(result) {
@@ -70,10 +81,18 @@ function browserDatabase(action, snapshot) {
       open.onsuccess = () => {
         const db = open.result;
         try {
-          const tx = db.transaction('progress', action === 'write' ? 'readwrite' : 'readonly');
+          const tx = db.transaction('progress', snapshot ? 'readwrite' : 'readonly');
           const records = tx.objectStore('progress');
-          const request = action === 'write' ? records.put(snapshot, STORAGE_KEY) : records.get(STORAGE_KEY);
-          tx.oncomplete = () => { db.close(); finish({ok:true, value:request.result}); };
+          const request = records.get(STORAGE_KEY);
+          let value;
+          request.onsuccess = () => {
+            value = request.result;
+            if (snapshot && savedTime(snapshot) >= savedTime(value)) {
+              records.put(snapshot, STORAGE_KEY);
+              value = snapshot;
+            }
+          };
+          tx.oncomplete = () => { db.close(); finish({ok:true, value}); };
           tx.onerror = tx.onabort = () => { db.close(); finish({ok:false}); };
         } catch (_) {
           db.close();
@@ -91,22 +110,30 @@ function validProgress(data) {
     !Array.isArray(data.levels) && archetypes.some(a => Object.prototype.hasOwnProperty.call(data.levels,a.id));
 }
 
+function savedTime(data) {
+  return Number.isFinite(data?.savedAt) ? data.savedAt : 0;
+}
+
 async function readSavedState() {
-  let status = 'missing';
+  let localStatus = 'missing';
+  let local;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw !== null) {
-      status = 'invalid';
-      const data = JSON.parse(raw);
-      if (validProgress(data)) return {status:'ok', data, from:'local'};
+    const encoded = localStorage.getItem(STORAGE_KEY);
+    if (encoded !== null) {
+      localStatus = 'invalid';
+      const data = JSON.parse(encoded);
+      if (validProgress(data)) local = data;
     }
   } catch (_) {
-    if (status !== 'invalid') status = 'unavailable';
+    if (localStatus !== 'invalid') localStatus = 'unavailable';
   }
 
-  const backup = await browserDatabase('read');
-  if (validProgress(backup.value)) return {status:'ok', data:backup.value, from:'backup'};
-  return {status:backup.ok || status === 'invalid' ? status : 'unavailable'};
+  const backup = await browserDatabase();
+  if (validProgress(backup.value) && (!local || savedTime(backup.value) > savedTime(local))) {
+    return {status:'ok', data:backup.value};
+  }
+  if (local) return {status:'ok', data:local};
+  return {status:backup.ok ? localStatus : 'unavailable'};
 }
 
 async function readProgress() {
@@ -123,50 +150,89 @@ window.addEventListener('message',async event=>{
 if(new URLSearchParams(location.search).get('bridge')==='1')return;
 
 function status(message,error=false){$('save').textContent=message;$('save').classList.toggle('save-error',error)}
-let saveRevision = 0;
-let backupQueue = Promise.resolve();
+let lastSavedAt = 0;
+const hostedLink = $('mastery-hosted');
+hostedLink.hidden = directlyHosted;
 
-function save() {
-  const snapshot = JSON.parse(JSON.stringify(state));
-  const revision = ++saveRevision;
+function updateHostedLink() {
+  const levels = normalizeLevels(state.levels);
+  const transfer = Object.values(levels).some(Boolean) ? transferPrefix + encodeURIComponent(JSON.stringify(levels)) : '';
+  hostedLink.href = HOSTED_URL + transfer;
+}
+
+async function save() {
+  const savedAt = Math.max(Date.now(), lastSavedAt + 1);
+  lastSavedAt = savedAt;
+  const snapshot = {...state, levels:{...state.levels}, savedAt};
   let stored = false;
   try {
     const encoded = JSON.stringify(snapshot);
     localStorage.setItem(STORAGE_KEY, encoded);
     stored = localStorage.getItem(STORAGE_KEY) === encoded;
   } catch (_) {}
-  if (stored) status('✓ 自動保存済み');
-  else status('ブラウザに保存しています…');
+  updateHostedLink();
+  if (stored) status('✓ この表示環境に保存しました');
+  else status('保存中です…');
 
-  backupQueue = backupQueue.then(() => browserDatabase('write', snapshot)).then(result => {
-    if (revision !== saveRevision || stored) return;
-    if (result.ok) status('✓ 自動保存済み（予備の保存先）');
-    else status('ブラウザに保存できませんでした。「バックアップを保存」から控えを残せます。', true);
-  });
+  if (stored) {
+    void browserDatabase(snapshot);
+    return true;
+  }
+  const backup = await browserDatabase(snapshot);
+  const backedUp = backup.ok && savedTime(backup.value) === savedAt;
+  if (savedAt !== lastSavedAt) return backedUp;
+  if (backedUp) {
+    status('✓ この表示環境に保存しました');
+  } else {
+    status(directlyHosted
+      ? '保存できませんでした。下の「バックアップを保存」から控えを残せます。'
+      : 'ここでは保存できませんでした。ページを閉じる前に「保存用ページで開く」と進捗を移せます。', true);
+  }
+  return backedUp;
+}
+
+function importHostedProgress() {
+  if (!directlyHosted || !location.hash.startsWith(transferPrefix)) return false;
+  const transfer = location.hash.slice(transferPrefix.length);
+  let data;
+  try { data = {levels:JSON.parse(decodeURIComponent(transfer))}; } catch (_) { return false; }
+  if (!validProgress(data)) return false;
+  const incoming = normalizeLevels(data.levels);
+  let changed = false;
+  for (const a of archetypes) {
+    if (incoming[a.id] <= state.levels[a.id]) continue;
+    state.levels[a.id] = incoming[a.id];
+    changed = true;
+  }
+  return changed;
 }
 
 async function load() {
   const saved = await readSavedState();
-  if (!saved.data) {
-    if (saved.status === 'invalid' || saved.status === 'unavailable') {
-      status('保存済みの進捗を読み込めませんでした。バックアップがあれば復元できます。', true);
+  if (saved.data) {
+    const data = saved.data;
+    lastSavedAt = savedTime(data);
+    for (const a of archetypes) {
+      const value = Number(data.levels[a.id]);
+      state.levels[a.id] = Number.isFinite(value) ? Math.max(0, Math.min(100, Math.floor(value))) : 0;
     }
-    return;
+    for (const key of ['excludeGK', 'incompleteOnly', 'showPlaystyles']) {
+      if (typeof data[key] === 'boolean') state[key] = data[key];
+    }
+    status('✓ 前回の進捗を復元しました');
+  } else if (saved.status === 'invalid' || saved.status === 'unavailable') {
+    status('保存済みの進捗を読み込めませんでした', true);
   }
 
-  const data = saved.data;
-  for (const a of archetypes) {
-    const value = Number(data.levels[a.id]);
-    state.levels[a.id] = Number.isFinite(value) ? Math.max(0, Math.min(100, Math.floor(value))) : 0;
-  }
-  for (const key of ['excludeGK', 'incompleteOnly', 'showPlaystyles']) {
-    if (typeof data[key] === 'boolean') state[key] = data[key];
-  }
-  status('✓ 前回の進捗を復元しました。');
-
-  if (saved.from === 'local') {
-    const snapshot = JSON.parse(JSON.stringify(state));
-    backupQueue = backupQueue.then(() => browserDatabase('write', snapshot));
+  updateHostedLink();
+  if (directlyHosted && location.hash.startsWith(transferPrefix)) {
+    const changed = importHostedProgress();
+    if (!changed) {
+      history.replaceState(history.state, '', location.pathname + location.search);
+      return;
+    }
+    $('bulk-result').textContent = 'リンクから進捗を引き継ぎました';
+    if (await save()) history.replaceState(history.state, '', location.pathname + location.search);
   }
 }
 
@@ -247,7 +313,7 @@ $('backup-file').onchange = async event => {
 };
 const copy=document.createElement('button');copy.type='button';copy.textContent='シミュレーター連携用データをコピー';copy.style.cssText='margin:8px 0;padding:7px 10px;border-radius:5px;cursor:pointer';
 const copyStatus=document.createElement('span');copyStatus.setAttribute('role','status');copyStatus.style.cssText='margin-left:8px;color:#526579;font-size:12px';
-$('save').after(copy,copyStatus);
+$('simulator-export').append(copy,copyStatus);
 copy.onclick=async()=>{const code=JSON.stringify({type:'fc27.mastery.progress',version:BRIDGE_VERSION,levels:normalizeLevels(state.levels)});try{await navigator.clipboard.writeText(code);copyStatus.textContent='コピーしました'}catch(_){const field=document.createElement('textarea');field.value=code;field.readOnly=true;field.setAttribute('aria-label','連携用データ');field.style.cssText='display:block;width:100%;min-height:65px;margin:8px 0';copyStatus.after(field);field.select();copyStatus.textContent='表示されたデータをコピーしてください'}};
 })();
 </script></body></html>
